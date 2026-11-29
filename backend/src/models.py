@@ -1,5 +1,6 @@
 from sqlalchemy import (
-    JSON, BigInteger, Boolean, Column, ForeignKey, Index, Integer, MetaData, String, Table, Text,
+    JSON, CheckConstraint, BigInteger, Boolean, Column, ForeignKey, Index, Integer, MetaData,
+    String, Table, Text,
 )
 
 
@@ -48,4 +49,66 @@ audits = Table(
     Column("subject", String(36), nullable=False),
     Column("created_at_ms", BigInteger, nullable=False),
     Index("audit_created", "created_at_ms"),
+)
+carrier_accounts = Table(
+    "carrier_accounts", metadata,
+    Column("carrier", String(40), primary_key=True),
+    # 恒等式：balance_cents == paid_cents - deducted_cents - held_cents
+    Column("paid_cents", BigInteger, nullable=False),
+    Column("deducted_cents", BigInteger, nullable=False),
+    Column("held_cents", BigInteger, nullable=False),
+    Column("balance_cents", BigInteger, nullable=False),
+    Column("updated_at_ms", BigInteger, nullable=False),
+    CheckConstraint(
+        "balance_cents = paid_cents - deducted_cents - held_cents",
+        name="carrier_accounts_balance_identity",
+    ),
+    CheckConstraint(
+        "balance_cents >= 0 AND held_cents >= 0 AND deducted_cents >= 0 AND paid_cents >= 0",
+        name="carrier_accounts_nonnegative",
+    ),
+)
+prepayments = Table(
+    "prepayments", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("carrier", String(40), ForeignKey("carrier_accounts.carrier"), nullable=False),
+    Column("amount_cents", BigInteger, nullable=False),
+    Column("actor", String(160), ForeignKey("users.email"), nullable=False),
+    Column("created_at_ms", BigInteger, nullable=False),
+    Index("prepayments_carrier", "carrier", "created_at_ms"),
+)
+ledger_holds = Table(
+    "ledger_holds", metadata,
+    Column("batch_id", String(36), ForeignKey("input_batches.id"), primary_key=True),
+    Column("carrier", String(40), ForeignKey("carrier_accounts.carrier"), nullable=False),
+    Column("requested_cents", BigInteger, nullable=False),
+    Column("held_cents", BigInteger, nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("created_at_ms", BigInteger, nullable=False),
+    Column("settled_at_ms", BigInteger),
+    Index("ledger_holds_carrier_status", "carrier", "status"),
+    CheckConstraint("held_cents >= 0 AND held_cents <= requested_cents",
+                    name="ledger_holds_within_request"),
+)
+ledger_deductions = Table(
+    "ledger_deductions", metadata,
+    Column("batch_id", String(36), ForeignKey("input_batches.id"), primary_key=True),
+    Column("run_id", String(36), ForeignKey("runs.id"), nullable=False),
+    Column("carrier", String(40), ForeignKey("carrier_accounts.carrier"), nullable=False),
+    Column("held_cents", BigInteger, nullable=False),
+    Column("deducted_cents", BigInteger, nullable=False),
+    Column("refunded_cents", BigInteger, nullable=False),
+    Column("created_at_ms", BigInteger, nullable=False),
+    Index("ledger_deductions_carrier", "carrier", "created_at_ms"),
+    CheckConstraint("deducted_cents + refunded_cents = held_cents",
+                    name="ledger_deductions_settles_hold"),
+)
+ledger_deduction_lines = Table(
+    "ledger_deduction_lines", metadata,
+    Column("batch_id", String(36), ForeignKey("ledger_deductions.batch_id"), primary_key=True),
+    Column("route", String(40), primary_key=True),
+    Column("seq", Integer, nullable=False),
+    Column("expected_cents", BigInteger, nullable=False),
+    Column("deducted_cents", BigInteger, nullable=False),
+    Index("ledger_lines_batch", "batch_id", "seq"),
 )

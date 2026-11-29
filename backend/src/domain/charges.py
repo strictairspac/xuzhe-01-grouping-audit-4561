@@ -37,3 +37,17 @@ def install_charge_inputs(connection: Connection, payload: Payload) -> None:
         connection.execute(text("""
             INSERT INTO audit_invoice_lines VALUES (:line_id, :route, :care, :billed_cents)
         """), [line.model_dump() for line in payload.invoice_lines])
+
+
+def expected_cents_for_payload(payload: dict) -> int:
+    """按现存费率计算整批核定费用（基础箱费 + 保全附加费），供申报上限使用。"""
+    from src.domain.inputs import Payload
+
+    parsed = Payload.model_validate(payload)
+    total = 0
+    for package in parsed.packages:
+        periods = (package.controlled_minutes + 29) // 30
+        total += package.crates * (
+            package.base_cents_per_crate + periods * CARE_RATES.get(package.care, 0)
+        )
+    return total

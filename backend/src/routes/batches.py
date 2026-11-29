@@ -25,4 +25,6 @@ def batch(batch_id: UUID):
 
 @router.post("", status_code=201)
 def create(body: BatchCreate, current: Actor = Depends(can_write)):
-    return create_batch(body.label, body.data.model_dump(mode="json"), current.email)
+    return create_batch(
+        body.label, body.data.model_dump(mode="json"), current.email, body.terms,
+    )

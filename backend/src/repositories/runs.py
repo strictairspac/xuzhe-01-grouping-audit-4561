@@ -33,10 +33,13 @@ def claim_next():
         if row is None:
             return None
         if row["attempts"] >= MAX_ATTEMPTS:
+            from src.repositories import ledger
+
             connection.execute(runs.update().where(runs.c.id == row["id"]).values(
                 status=Status.FAILED, finished_at_ms=now, claim=None, lease_at_ms=None,
                 error="Execution lease expired repeatedly",
             ))
+            ledger.release_batch(connection, row["input_id"], row["actor"])
             record(connection, row["actor"], Action.COMPLETE, row["id"])
             return None
         claim = new_id()
@@ -47,7 +50,12 @@ def claim_next():
         return row["id"], claim, row["actor"], payload
 
 
-def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bool:
+def finish(run_id: str, claim: str, actor: str, evidence=None, error=None, on_success=None) -> bool:
+    """落账。成功时在同一事务内先执行 ``on_success``（差异单实扣），再写证据。
+
+    证据与实扣同成同败：占款只会在证据落库的同一事务里被实扣或退回，
+    重试也不会重复扣款（账务按批次幂等）。
+    """
     with engine.begin() as connection:
         statement = runs.update().where(
             runs.c.id == run_id, runs.c.claim == claim, runs.c.status == Status.RUNNING,
@@ -58,9 +66,18 @@ def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bo
         if connection.execute(statement).rowcount != 1:
             return False
         if error is None:
+            if on_success is not None:
+                on_success(connection, run_id)
             connection.execute(results.insert().values(
                 run_id=run_id, checksum=checksum(evidence), evidence=evidence,
             ))
+        else:
+            from src.repositories import ledger
+
+            batch_id = connection.execute(
+                select(runs.c.input_id).where(runs.c.id == run_id)
+            ).scalar_one()
+            ledger.release_batch(connection, batch_id, actor)
         record(connection, actor, Action.COMPLETE, run_id)
         return True
 
@@ -71,7 +88,30 @@ def get_run(run_id: str):
     ).where(runs.c.id == run_id)
     with engine.connect() as connection:
         row = connection.execute(query).mappings().first()
-        return dict(row) if row else None
+        if row is None:
+            return None
+        return batch_run_detail(connection, dict(row))
+
+
+def batch_run_detail(connection, run: dict) -> dict:
+    from src.repositories import ledger
+
+    run["hold"] = ledger.read_hold(connection, run["input_id"])
+    run["deduction"] = ledger.read_deduction(connection, run["input_id"])
+    return run
+
+
+def batch_terms_for_run(run_id: str) -> "BatchTerms":
+    from src.domain.inputs import BatchTerms
+
+    with engine.connect() as connection:
+        payload = connection.execute(
+            select(inputs.c.payload).select_from(
+                runs.join(inputs, runs.c.input_id == inputs.c.id)
+            ).where(runs.c.id == run_id)
+        ).scalar_one()
+    terms = (payload or {}).get("terms") or {}
+    return BatchTerms.model_validate(terms) if terms else BatchTerms()
 
 
 def list_runs(limit: int, offset: int):
